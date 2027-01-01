@@ -1,12 +1,15 @@
 // port/sdk/vmx: Xbox 360 VMX128 vector intrinsics (<vectorintrinsics.h>) for 32-bit MS-ABI game and Havok code.
 //
-// Compiled as part of halo3_sdk so struct __vector4 layout and 32-bit MS-ABI struct-return conventions match tu/
+// Compiled as part of halo3_sdk so struct __vector4 layout and 32-bit MS-ABI struct-return conventions match source/ and third_party/
 // identically on both Linux (i686-pc-windows-msvc-elf) and Windows (i686-pc-windows-msvc).
 #define PORT_VMX128_IMPL 1
 #include <xtl.h>
 #include <vectorintrinsics.h>
 
 extern "C" void *port_vmx_reg_bank(void);
+#if defined(__ELF__) && !defined(__ANDROID__)
+extern "C" __thread __attribute__((aligned(16), tls_model("initial-exec"))) unsigned char port_tls_vmx_regs[128 * 16];
+#endif
 
 namespace {
 
@@ -1102,14 +1105,24 @@ __vector4 __vupkd3d(__vector4 VRB, __VECTOR_PACK_TYPES DT)
 
 __vector4 __VMXGetReg(const int reg)
 {
+#if defined(__ELF__) && !defined(__ANDROID__)
+    __vector4 v;
+    __builtin_memcpy(&v, port_tls_vmx_regs + ((unsigned int)(reg & 127) << 4), 16);
+    return v;
+#else
     const __vector4 *bank = (const __vector4 *)port_vmx_reg_bank();
     return bank[reg & 127];
+#endif
 }
 
 void __VMXSetReg(const int reg, __vector4 val)
 {
+#if defined(__ELF__) && !defined(__ANDROID__)
+    __builtin_memcpy(port_tls_vmx_regs + ((unsigned int)(reg & 127) << 4), &val, 16);
+#else
     __vector4 *bank = (__vector4 *)port_vmx_reg_bank();
     bank[reg & 127] = val;
+#endif
 }
 
 } // extern "C"

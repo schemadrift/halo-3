@@ -116,8 +116,8 @@ VF_EXP_SHIFT :: 8
 VF_SWIZZLE_SHIFT :: 16
 
 // XeVertexFetch.unpack[k] (version 5): element k's layout, which the device derives from its format and flags
-// (xe_vertex_unpack_fill in xenos_spirv_abi.h), so the shader decodes every format with the same straight-line code
-// instead of a switch over the formats at each vfetch.
+// (xe_vertex_unpack_fill in xenos_spirv_abi.h). Packed integers use the component layout below. Half and single
+// precision floats occupy successive halfwords and words respectively.
 //   x: component c's bit offset in its word (bits 0-4) and word index (bits 5-6), at bits 8c
 //   y: component c's width in bits (0: the format lacks it, read as 0), at bits 8c
 //   z: VF_MODE_* | VF_SIGNED / VF_INTEGER / VF_NO_ZERO as in the element flags (no zero only when signed)
@@ -133,7 +133,7 @@ VF_MODE_SHIFT :: 4 // the mode at bits 4-5 of unpack.z
 // feeds through the fetch constant's swizzle (degammaed), y = 2^exp_adjust as float bits.
 
 // The binding contract's version: the shader pack (version 3) records it, and the device refuses a pack of another.
-// 1: tmp/ucode_spirv's first contract (XeSystem 176 bytes); 2: XeSystem.tessellation and .clip_planes (288 bytes),
+// 1: initial contract (XeSystem 176 bytes); 2: XeSystem.tessellation and .clip_planes (288 bytes),
 // declaration swizzles in XeVertexFetch element flags, adaptive tessellation helpers; 3: memexport ranges; 4: GPUSIGN_GAMMA
 // fetches degammaed in the shader (the device keeps the raw codes in the image); 5: the device derives the degamma
 // component mask and exp_adjust scale of each fetch constant (XeFetch.derived) and the layout of each vertex element

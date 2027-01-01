@@ -1,5 +1,6 @@
 // port/data: Xbox 360 (Xenos) texture untiling, endian conversion and format transcoding (see texture_convert.h).
 #include "texture_convert.h"
+#include "bc_decode.h"
 
 #include "data_crt.h"
 
@@ -8,6 +9,10 @@
 #define __MM_MALLOC_H
 #endif
 #include <emmintrin.h>
+#define H3_TEX_SIMD 1
+#elif defined(HALO3_64BIT) && defined(__aarch64__)
+#include <arm_neon.h>
+#define H3_TEX_SIMD 1
 #endif
 
 namespace {
@@ -71,15 +76,11 @@ static inline uint32_t max_u32(uint32_t a, uint32_t b) { return a > b ? a : b; }
 static inline uint32_t min_u32(uint32_t a, uint32_t b) { return a < b ? a : b; }
 
 static inline uint32_t log2_ceil(uint32_t v) {
-    uint32_t r = 0;
-    while ((1u << r) < v) ++r;
-    return r;
+    return v > 1u ? (32u - (uint32_t)__builtin_clz(v - 1u)) : 0u;
 }
 
 static inline uint32_t log2_floor(uint32_t v) {
-    uint32_t r = 0;
-    while (v >>= 1) ++r;
-    return r;
+    return v > 1u ? (31u - (uint32_t)__builtin_clz(v)) : 0u;
 }
 
 static inline uint32_t next_pow2(uint32_t v) { return 1u << log2_ceil(v); }
@@ -294,7 +295,7 @@ static s_level_addressing level_addressing(const s_xenos_texture_desc *desc, con
 // them all. The offset is ((tile * 64 + inner) << log2 >> 8) * 4096 plus bank, pipe and low address bits below 4096,
 // so it grows with the tile index but for those low bits: the tiles are visited from the largest index down, each
 // one's blocks in full, until a tile's largest possible offset is below the largest found. The answer is the full
-// scan's (xenos_texture_get_source_extent compares them for every retail bitmap: tmp/perf_hitch/tests). Returns 0
+// scan's (verified against retail bitmaps by xenos_texture_get_source_extent). Returns 0
 // when the rows of tiles are narrower than the rectangle (not a layout D3D makes): the caller then scans every block.
 static int tiled_2d_max_offset(uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1, uint32_t pitch_blocks, uint32_t log2,
                                uint32_t *out) {
@@ -597,7 +598,7 @@ static inline uint16_t rd16le(const uint8_t *p) { return (uint16_t)(p[0] | (p[1]
 static inline uint32_t rd32le(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
 static inline void wr16le(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 
-#if defined(HALO3_64BIT) && defined(__SSE2__)
+#if defined(H3_TEX_SIMD)
 template <uint32_t k_bpb, e_transcode k_transcode>
 [[gnu::noinline]] static bool copy_tiled_2d_tail(uint8_t *row, const s_level_addressing &a, uint32_t bx, uint32_t wb,
                                                 uint32_t by, const uint8_t *src, size_t ssize, uint32_t endian) {
@@ -652,6 +653,7 @@ template <uint32_t k_bpb, e_transcode k_transcode, uint32_t k_endian>
                     memcpy(d, s, k_run_bytes);
                     continue;
                 }
+#if defined(__SSE2__)
                 __m128i v = _mm_loadu_si128((const __m128i *)s);
                 if (k_transcode == k_transcode_4444) {
                     constexpr int k_rotate = k_endian == k_xenos_endian_8in16 ? 12 : 4;
@@ -670,6 +672,30 @@ template <uint32_t k_bpb, e_transcode k_transcode, uint32_t k_endian>
                     v = _mm_or_si128(_mm_and_si128(v, _mm_set1_epi16((short)0x83e0)), _mm_or_si128(x, z));
                 }
                 _mm_storeu_si128((__m128i *)d, v);
+#elif defined(__aarch64__)
+                uint8x16_t v = vld1q_u8(s);
+                if (k_transcode == k_transcode_4444) {
+                    constexpr int k_rotate = k_endian == k_xenos_endian_8in16 ? 12 : 4;
+                    const uint16x8_t v16 = vreinterpretq_u16_u8(v);
+                    v = vreinterpretq_u8_u16(vorrq_u16(vshlq_n_u16(v16, k_rotate), vshrq_n_u16(v16, 16 - k_rotate)));
+                } else if (k_endian == k_xenos_endian_8in16) {
+                    v = vrev16q_u8(v);
+                } else if (k_endian == k_xenos_endian_8in32) {
+                    v = vrev32q_u8(v);
+                } else if (k_endian == k_xenos_endian_16in32) {
+                    v = vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(v)));
+                }
+                if (k_transcode == k_transcode_bc5_bias)
+                    v = veorq_u8(v, vreinterpretq_u8_u64(vdupq_n_u64(0x8080ull)));
+                if (k_transcode == k_transcode_1555) {
+                    const uint16x8_t v16 = vreinterpretq_u16_u8(v);
+                    const uint16x8_t channel_mask = vdupq_n_u16(0x1fu);
+                    const uint16x8_t x = vshlq_n_u16(vandq_u16(v16, channel_mask), 10);
+                    const uint16x8_t z = vandq_u16(vshrq_n_u16(v16, 10), channel_mask);
+                    v = vreinterpretq_u8_u16(vorrq_u16(vandq_u16(v16, vdupq_n_u16(0x83e0u)), vorrq_u16(x, z)));
+                }
+                vst1q_u8(d, v);
+#endif
             }
         }
         if (bx < wb && !copy_tiled_2d_tail<k_bpb, k_transcode>(row, a, bx, wb, by, src, ssize, k_endian)) return false;
@@ -706,10 +732,11 @@ static inline void store_texel_block(uint8_t *dst, uint32_t row_pitch, uint32_t 
             memcpy(dst + (y0 + y) * row_pitch + (x0 + x) * k_bytes, texels + (y * 4 + x) * k_bytes, k_bytes);
 }
 
-#if defined(HALO3_64BIT) && defined(__SSE2__)
+#if defined(H3_TEX_SIMD)
 static inline void store_full_ctx1(uint8_t *dst, uint32_t pitch, uint32_t indices, const uint8_t palette[4][2],
                                    bool biased) {
     const uint32_t bias = biased ? 0x8080u : 0;
+#if defined(__SSE2__)
     const __m128i p0 = _mm_set1_epi16((short)(rd16le(palette[0]) ^ bias));
     const __m128i p1 = _mm_set1_epi16((short)(rd16le(palette[1]) ^ bias));
     const __m128i p2 = _mm_set1_epi16((short)(rd16le(palette[2]) ^ bias));
@@ -726,12 +753,30 @@ static inline void store_full_ctx1(uint8_t *dst, uint32_t pitch, uint32_t indice
         _mm_storel_epi64((__m128i *)(dst + y * pitch), texels);
         _mm_storel_epi64((__m128i *)(dst + (y + 1) * pitch), _mm_srli_si128(texels, 8));
     }
+#elif defined(__aarch64__)
+    const uint16x8_t p0 = vdupq_n_u16((uint16_t)(rd16le(palette[0]) ^ bias));
+    const uint16x8_t p1 = vdupq_n_u16((uint16_t)(rd16le(palette[1]) ^ bias));
+    const uint16x8_t p2 = vdupq_n_u16((uint16_t)(rd16le(palette[2]) ^ bias));
+    const uint16x8_t p3 = vdupq_n_u16((uint16_t)(rd16le(palette[3]) ^ bias));
+    static const uint16_t k_shifts[8] = { 0x4000u, 0x1000u, 0x400u, 0x100u, 0x40u, 0x10u, 4u, 1u };
+    const uint16x8_t shifts = vld1q_u16(k_shifts);
+    for (uint32_t y = 0; y < 4; y += 2) {
+        const int16x8_t codes = vreinterpretq_s16_u16(vmulq_u16(vdupq_n_u16((uint16_t)(indices >> (8 * y))), shifts));
+        const uint16x8_t lo = vreinterpretq_u16_s16(vshrq_n_s16(vshlq_n_s16(codes, 1), 15));
+        const uint16x8_t hi = vreinterpretq_u16_s16(vshrq_n_s16(codes, 15));
+        const uint16x8_t a = vbslq_u16(lo, p1, p0);
+        const uint16x8_t b = vbslq_u16(lo, p3, p2);
+        const uint16x8_t texels = vbslq_u16(hi, b, a);
+        vst1_u16((uint16_t *)(dst + y * pitch), vget_low_u16(texels));
+        vst1_u16((uint16_t *)(dst + (y + 1) * pitch), vget_high_u16(texels));
+    }
+#endif
 }
 #endif
 
 // CTX1 (endian-swapped): bytes 0..3 = X0 Y0 X1 Y1 endpoints, bytes 4..7 = 2-bit codes, texel (x, y) at bit 2(4y + x).
 // Codes are DXT's: 0 -> e0, 1 -> e1, 2 -> (2 e0 + e1) / 3, 3 -> (e0 + 2 e1) / 3, truncated (xenia texture_load_ctx1).
-#if defined(HALO3_64BIT) && defined(__SSE2__)
+#if defined(H3_TEX_SIMD)
 template <bool k_full_block = false>
 static void decode_ctx1(const uint8_t *block, uint8_t *texels, uint32_t pitch = 0, bool biased = false) {
 #else
@@ -748,7 +793,7 @@ static void decode_ctx1(const uint8_t *block, uint8_t texels[16 * 2]) {
         palette[c][0] = (uint8_t)((wl * e0x + wh * e1x) / 3u);
         palette[c][1] = (uint8_t)((wl * e0y + wh * e1y) / 3u);
     }
-#if defined(HALO3_64BIT) && defined(__SSE2__)
+#if defined(H3_TEX_SIMD)
     if (k_full_block) {
         store_full_ctx1(texels, pitch, codes, palette, biased);
         return;
@@ -788,24 +833,6 @@ static void decode_dxt3a_1111(const uint8_t *block, uint8_t texels[16 * 4]) {
     }
 }
 
-// BC4 (DXT5A, one half of DXN; PC layout once endian-swapped): two 8-bit endpoints, then 3-bit codes, texel i at
-// bit 16 + 3i. e0 > e1: eight levels, else six and 0 / 255. Interpolated levels round to nearest.
-static void decode_bc4(const uint8_t *block, uint8_t *texels, uint32_t stride) {
-    const uint32_t e0 = block[0], e1 = block[1];
-    uint32_t levels[8] = { e0, e1, 0, 0, 0, 0, 0, 255 };
-    if (e0 > e1) {
-        for (uint32_t k = 1; k < 7; ++k) levels[k + 1] = ((7u - k) * e0 + k * e1 + 3u) / 7u;
-    } else {
-        for (uint32_t k = 1; k < 5; ++k) levels[k + 1] = ((5u - k) * e0 + k * e1 + 2u) / 5u;
-        levels[6] = 0;
-    }
-    for (uint32_t half = 0; half < 2; ++half) { // eight 3-bit codes in each 24-bit half
-        const uint8_t *b = block + 2 + 3 * half;
-        const uint32_t codes = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16);
-        for (uint32_t i = 0; i < 8; ++i) texels[(half * 8 + i) * stride] = (uint8_t)levels[(codes >> (3u * i)) & 7u];
-    }
-}
-
 // Xenos GPUSIGN_GAMMA fetch: the texture unit's piecewise-linear degamma (xenia xenos.cc PWLGammaToLinear: codes
 // 0-63 slope 1/4, 64-95 slope 1/2, 96-191 slope 1, 192-255 slope 2, in 10-bit units), as 16-bit UNORM.
 static uint16_t pwl_unit_to_linear16(float gamma) {
@@ -842,8 +869,8 @@ static uint32_t decode_8bit_texels(uint32_t transcode, const uint8_t *block, uin
     case k_transcode_dxt3a: decode_dxt3a(block, texels); return 4;
     case k_transcode_dxt3a_1111: decode_dxt3a_1111(block, texels); return 4;
     case k_transcode_ctx1: decode_ctx1(block, texels); return 4;
-    case k_transcode_bc4: decode_bc4(block, texels, 1); return 4;
-    case k_transcode_bc5: decode_bc4(block, texels, 2); decode_bc4(block + 8, texels + 1, 2); return 4;
+    case k_transcode_bc4: bc::decode_channel(block, texels, 1); return 4;
+    case k_transcode_bc5: bc::decode_channel(block, texels, 2); bc::decode_channel(block + 8, texels + 1, 2); return 4;
     default: memcpy(texels, block, channels); return 1;
     }
 }
@@ -1029,7 +1056,7 @@ extern "C" int xenos_texture_convert(
                     }
                     continue;
                 }
-#if defined(__SSE2__)
+#if defined(H3_TEX_SIMD)
                 if (addressing.mode == 1 && !sl.packed && wb >= 8 && !conv.gamma && conv.out_bytes == bpb) {
                     switch (conv.transcode) {
                     case k_transcode_copy: {
@@ -1095,7 +1122,7 @@ extern "C" int xenos_texture_convert(
                                                conv.channels, conv.gamma, pwl);
                             continue;
                         }
-#if defined(HALO3_64BIT) && defined(__SSE2__)
+#if defined(H3_TEX_SIMD)
                         if ((conv.transcode == k_transcode_ctx1 || conv.transcode == k_transcode_ctx1_bias) &&
                             addressing.mode == 1 && !sl.packed && wb >= 8 && bx < w / 4 && by < h / 4) {
                             decode_ctx1<true>(block, slice + by * 4 * dl.row_pitch + bx * 8, dl.row_pitch,

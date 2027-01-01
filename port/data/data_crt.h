@@ -4,7 +4,7 @@
 /*
  * The C library functions port/data uses. The Windows build compiles against no C library headers (msvcrt.dll is
  * linked through MinGW's import library, as for port/sdk/runtime), so the declarations are spelled out there; hosted
- * builds (Linux, the tmp/ tests) take them from the system headers.
+ * builds (Linux and standalone tests) take them from the system headers.
  */
 #include <stddef.h>
 
@@ -28,6 +28,7 @@ void *malloc(size_t size);
 void *calloc(size_t count, size_t size);
 void *realloc(void *block, size_t size);
 int memcmp(const void *a, const void *b, size_t size);
+size_t strlen(const char *s);
 void free(void *block);
 char *getenv(const char *name);
 /* Whole-file reads (msvcrt's stdio; the FILE structure is never looked into). */

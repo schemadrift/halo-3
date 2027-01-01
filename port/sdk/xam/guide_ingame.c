@@ -14,6 +14,7 @@ __declspec(dllimport) char *__cdecl getenv(const char *name);
 char *getenv(const char *name);
 #endif
 
+#include "../runtime/port_cpu.h"
 #include "guide_ingame.h"
 #include "../input/pointer_viewport.h"
 #include "../input/port_input.h"
@@ -36,7 +37,7 @@ static struct {
 static void layout_lock(void)
 {
     while (__atomic_test_and_set(&g_ingame.busy, __ATOMIC_ACQUIRE))
-        __builtin_ia32_pause();
+        port_cpu_relax();
 }
 static void layout_unlock(void) { __atomic_clear(&g_ingame.busy, __ATOMIC_RELEASE); }
 
@@ -326,9 +327,15 @@ PORT_MS_ABI int guide_ingame_frame(guide_view *view, int drawable)
     if (__atomic_load_n(&g_ingame.live, __ATOMIC_RELAXED) != drawable)
         __atomic_store_n(&g_ingame.live, drawable, __ATOMIC_RELEASE);
     samples_run();
-    const unsigned long session = showing_session();
-    if (session == 0)
-        return 0;
+    unsigned long session = showing_session();
+    if (session == 0) {
+        if (drawable) {
+            guide_maybe_prompt_live_claim();
+            session = showing_session();
+        }
+        if (session == 0)
+            return 0;
+    }
     // the view the renderer keeps is rebuilt only when something shown changed
     if (!(view->open && view->session == session && view->revision == guide_revision())) {
         const char *grids[GUIDE_PANES] = { 0 };
@@ -529,7 +536,7 @@ static struct {
 static void toast_lock(void)
 {
     while (__atomic_test_and_set(&g_toasts.busy, __ATOMIC_ACQUIRE))
-        __builtin_ia32_pause();
+        port_cpu_relax();
 }
 static void toast_unlock(void) { __atomic_clear(&g_toasts.busy, __ATOMIC_RELEASE); }
 
@@ -613,7 +620,7 @@ PORT_MS_ABI int guide_ingame_toast_frame(unsigned int now, int drawable, guide_t
         // it pops in with Halo 3's own fanfare: a promotion's for an achievement, the party-up for an invite
         if (g_toasts.queue[0].kind == GUIDE_TOAST_INVITE)
             chime = GUIDE_SOUND_PARTY_UP;
-        else if (g_toasts.queue[0].kind == GUIDE_TOAST_ACHIEVEMENT)
+        else if (g_toasts.queue[0].kind == GUIDE_TOAST_ACHIEVEMENT || g_toasts.queue[0].kind == GUIDE_TOAST_UPDATE)
             chime = GUIDE_SOUND_RANK_UP;
     }
     g_toasts.last = now;
