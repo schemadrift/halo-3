@@ -91,6 +91,7 @@ jobs:
 
           BEFORE="$(git rev-parse HEAD)"
           UPSTREAM_TIP="$(git rev-parse "upstream/${UPSTREAM_BRANCH}")"
+          CONFLICTED=""
 
           merge_in_progress() {
             [ -f .git/MERGE_HEAD ]
@@ -107,10 +108,34 @@ jobs:
             git diff --name-only --diff-filter=U || true
           }
 
+          merge_ref() {
+            local ref="$1"
+            local message="$2"
+            if git merge --no-edit -m "${message}" "${ref}"; then
+              return 0
+            fi
+            # A rewritten upstream commit can be a new root with no merge-base.
+            # If Git refused the unrelated history, retry so a tree-matched
+            # rewrite can still be recorded.
+            if ! git merge-base HEAD "${ref}" >/dev/null 2>&1; then
+              git merge --abort >/dev/null 2>&1 || true
+              git reset --hard HEAD
+              git merge --allow-unrelated-histories --no-edit -m "${message}" "${ref}"
+              return $?
+            fi
+            return 1
+          }
+
           fail_sync() {
             echo "::error::$1"
             echo "Conflicted paths:"
-            list_conflicts
+            if merge_in_progress; then
+              list_conflicts
+            elif [ -n "${CONFLICTED:-}" ]; then
+              printf '%s\n' "${CONFLICTED}"
+            else
+              echo "(none reported)"
+            fi
             abort_merge
             echo "Aborted merge; ${DEFAULT_BRANCH} was left unchanged at ${BEFORE}."
             exit 1
@@ -175,7 +200,11 @@ jobs:
               while read -r tag; do
                 peeled="$(git rev-parse "${tag}^{commit}" 2>/dev/null || true)"
                 [ -n "${peeled}" ] || continue
-                if git merge-base --is-ancestor "${BEFORE}" "${peeled}"; then
+                # Tags can keep the pre-rewrite history reachable. Accept a tag
+                # that still shares a merge-base with this fork and is not
+                # already contained in the current default branch.
+                if git merge-base "${BEFORE}" "${peeled}" >/dev/null 2>&1 \
+                  && ! git merge-base --is-ancestor "${peeled}" "${BEFORE}"; then
                   if [ -z "${NEWEST_CONNECTED}" ] || git merge-base --is-ancestor "${NEWEST_CONNECTED}" "${peeled}"; then
                     NEWEST_CONNECTED="${peeled}"
                   fi
@@ -188,20 +217,15 @@ jobs:
             fi
 
             if [ -z "${REWRITTEN_MATCH}" ]; then
-              if [ -n "${CONFLICTED}" ]; then
-                printf '%s\n' "${CONFLICTED}" | while read -r path; do
-                  echo "conflict: ${path}"
-                done
-              fi
               fail_sync "Merge conflict while syncing ${UPSTREAM_REPO}:${UPSTREAM_BRANCH}."
             fi
 
-            if ! git merge --no-edit -m "Merge rewritten upstream history ${REWRITTEN_MATCH} into ${DEFAULT_BRANCH}" "${REWRITTEN_MATCH}"; then
+            if ! merge_ref "${REWRITTEN_MATCH}" "Merge rewritten upstream history ${REWRITTEN_MATCH} into ${DEFAULT_BRANCH}"; then
               fail_sync "Merge conflict while recording rewritten upstream history ${REWRITTEN_MATCH}."
             fi
 
             if ! git merge-base --is-ancestor "${UPSTREAM_TIP}" HEAD; then
-              if ! git merge --no-edit -m "Merge ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} into ${DEFAULT_BRANCH}" "upstream/${UPSTREAM_BRANCH}"; then
+              if ! merge_ref "${UPSTREAM_TIP}" "Merge ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} into ${DEFAULT_BRANCH}"; then
                 fail_sync "Merge conflict while syncing ${UPSTREAM_REPO}:${UPSTREAM_BRANCH} after recording rewritten history."
               fi
             fi
