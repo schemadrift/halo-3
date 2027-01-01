@@ -1,0 +1,91 @@
+#ifndef OBJECTS_DAMAGE_DATA_H
+#define OBJECTS_DAMAGE_DATA_H
+
+#include "objects/damage_owner.h"
+#include "objects/object_types.h"
+#include "objects/object_reference_types.h"
+#include "math/real_math_types.h"
+#include "game/materials.h"
+#include <stddef.h>
+
+struct damage_proximity_object;
+struct s_projectile_material_response_definition;
+
+enum e_damage_data_flags
+{
+    _damage_data_area_of_effect_bit = 0,
+    _damage_data_headshot_bit = 1,
+    _damage_data_kill_instantly_bit = 2,
+    _damage_data_projectile_attached_bit = 3,
+    _damage_data_silent_bit = 4,
+    _damage_data_ignore_shields_bit = 5,
+    _damage_data_infected_aoe_bit = 6,
+    _damage_data_silent_kill_bit = 7,
+    _damage_data_from_simulation_bit = 8,
+    _damage_data_transferred_bit = 9,
+    _damage_data_no_statistics_bit = 11,
+    _damage_data_direct_to_object_bit = 12,
+    _damage_data_aoe_core_bit = 13,
+    _damage_data_skip_vehicle_transfer_bit = 14,
+    _damage_data_collision_partial_multiplier_bit = 15,
+    _damage_data_aoe_model_targets_bit = 16,
+    _damage_data_kill_force_bit = 17
+};
+
+// Damage event data shared by damage, action and weapon code.
+struct s_damage_data
+{
+    s_damage_data() {}
+
+    long effect;
+    unsigned long flags;
+    union
+    {
+        s_damage_owner damage_owner;
+        s_damage_owner owner;
+        s_damage_owner owner_data;
+    };
+    long damage_owner_object_index;
+    long object_index;
+    unsigned long damage_identifier;
+    s_location location;
+    real_point3d origin;
+    real_point3d position;
+    real_vector3d direction;
+    real_vector3d initial_direction;
+    union
+    {
+        float scale[3];
+        struct
+        {
+            float amount;
+            float shield_amount;
+            union
+            {
+                float cone_amount;
+                float multiplier;
+            };
+        };
+    };
+    float distance;
+    float weight;
+    unsigned char close;
+    unsigned char in_range;
+    real_vector3d cone_direction;
+    long ultimate_parent_index;
+    float shield_vitality;
+    c_global_material_type material_type;
+    short shot_id;
+    const s_projectile_material_response_definition *material_response;
+    unsigned char reporting_info;
+    damage_proximity_object *proximity;
+    long model_region_index;
+};
+
+static_assert(sizeof(void *) != 4 || sizeof(s_damage_data) == 0x94, "damage_data_size");
+static_assert(offsetof(s_damage_data, material_type) == 0x80, "damage_data_material_offset");
+static_assert(offsetof(s_damage_data, amount) == 0x54, "damage_data_amount_offset");
+static_assert(offsetof(s_damage_data, shot_id) == 0x82, "damage_data_shot_id_offset");
+static_assert(sizeof(void *) != 4 || offsetof(s_damage_data, model_region_index) == 0x90, "damage_data_region_offset");
+
+#endif // OBJECTS_DAMAGE_DATA_H

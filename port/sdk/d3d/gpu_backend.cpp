@@ -10,24 +10,19 @@ namespace {
 
 // ---- the registry ----
 
-// A backend this build knows of: its kind, log name, the data file of its pipeline cache, the variable naming a shader
-// pack for it alone (NULL: the shared HALO3_SHADER_PACK), and its creator (NULL: not in this build: Direct3D 12 is
-// Windows only, d3d12_backend.cpp).
+// A backend this build knows of: its kind, log name, the data file of its pipeline cache, and its creator.
 struct s_backend_entry {
     uint32_t kind;
     const char *name;
     const char *pipeline_cache_file;
-    const char *shader_pack_variable;
     gpu_result (*create)(const s_gpu_backend_create_info *info, s_gpu_backend **out_backend);
 };
 
 const s_backend_entry k_backends[] = {
-    { k_gpu_backend_vulkan, "vulkan", "pipeline_cache.bin", 0, vulkan_gpu_backend_create },
-#if defined(_WIN32)
-    { k_gpu_backend_d3d12, "d3d12", "pipeline_cache_d3d12.bin", "HALO3_SHADER_PACK_DXIL", d3d12_gpu_backend_create },
-#else
-    { k_gpu_backend_d3d12, "d3d12", "pipeline_cache_d3d12.bin", "HALO3_SHADER_PACK_DXIL", 0 },
+#if defined(__APPLE__)
+    { k_gpu_backend_metal, "metal", nullptr, metal_gpu_backend_create },
 #endif
+    { k_gpu_backend_vulkan, "vulkan", "pipeline_cache.bin", vulkan_gpu_backend_create },
 };
 
 const s_backend_entry *backend_entry(uint32_t kind)
@@ -103,14 +98,41 @@ size_t format_decimal(char *out, uint32_t value)
 
 extern "C" {
 
-#ifdef HALO3_64BIT
-uint32_t vulkan_gpu_gather_depth(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination,
-                                 s_gpu_buffer *parameters, uint32_t offset, uint32_t width, uint32_t height);
+#ifdef HALO3_DEV_MODE
+void vulkan_gpu_dev_postfx(s_gpu_backend *gpu, s_gpu_render_target *target,
+                           int prepare_glass, float tilt_shift_strength,
+                           const uint8_t *outline_mask, uint32_t outline_w, uint32_t outline_h,
+                           uint32_t outline_rgba);
+void vulkan_gpu_draw_overlay(s_gpu_backend *gpu, s_gpu_render_target *target,
+                             const uint8_t *atlas_rgba, uint32_t atlas_w, uint32_t atlas_h,
+                             uint32_t atlas_generation,
+                             const uint8_t *thumb_rgba, uint32_t thumb_w, uint32_t thumb_h,
+                             uint32_t thumb_generation,
+                             const s_gpu_overlay_vertex *verts, uint32_t vertex_count,
+                             const uint16_t *indices, uint32_t index_count,
+                             const s_gpu_overlay_cmd *cmds, uint32_t cmd_count);
 
-uint32_t gpu_cmd_gather_depth(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination,
-                              s_gpu_buffer *parameters, uint32_t offset, uint32_t width, uint32_t height)
+void gpu_cmd_dev_postfx(s_gpu_backend *gpu, s_gpu_render_target *target,
+                        int prepare_glass, float tilt_shift_strength,
+                        const uint8_t *outline_mask, uint32_t outline_w, uint32_t outline_h,
+                        uint32_t outline_rgba)
 {
-    return vulkan_gpu_gather_depth(gpu, source, destination, parameters, offset, width, height);
+    vulkan_gpu_dev_postfx(gpu, target, prepare_glass, tilt_shift_strength,
+                          outline_mask, outline_w, outline_h, outline_rgba);
+}
+
+void gpu_cmd_draw_overlay(s_gpu_backend *gpu, s_gpu_render_target *target,
+                          const uint8_t *atlas_rgba, uint32_t atlas_w, uint32_t atlas_h,
+                          uint32_t atlas_generation,
+                          const uint8_t *thumb_rgba, uint32_t thumb_w, uint32_t thumb_h,
+                          uint32_t thumb_generation,
+                          const s_gpu_overlay_vertex *verts, uint32_t vertex_count,
+                          const uint16_t *indices, uint32_t index_count,
+                          const s_gpu_overlay_cmd *cmds, uint32_t cmd_count)
+{
+    vulkan_gpu_draw_overlay(gpu, target, atlas_rgba, atlas_w, atlas_h, atlas_generation,
+                            thumb_rgba, thumb_w, thumb_h, thumb_generation,
+                            verts, vertex_count, indices, index_count, cmds, cmd_count);
 }
 #endif
 
@@ -121,11 +143,16 @@ uint32_t gpu_renderer_requested(void)
     const char *text = getenv("HALO3_RENDERER");
     if (text == 0 || text[0] == '\0' || equals_ignoring_case(text, "auto"))
         return k_gpu_renderer_auto;
+#ifdef __APPLE__
+    if (equals_ignoring_case(text, "metal")) return k_gpu_renderer_metal;
+#endif
     if (equals_ignoring_case(text, "vulkan"))
         return k_gpu_renderer_vulkan;
-    if (equals_ignoring_case(text, "d3d12"))
-        return k_gpu_renderer_d3d12;
-    port_write_error("renderer: HALO3_RENDERER is not auto, vulkan or d3d12; using auto\n");
+#ifdef __APPLE__
+    port_write_error("renderer: HALO3_RENDERER is not auto, metal or vulkan; using auto\n");
+#else
+    port_write_error("renderer: HALO3_RENDERER is not auto or vulkan; using auto\n");
+#endif
     return k_gpu_renderer_auto;
 }
 
@@ -137,36 +164,21 @@ int gpu_renderer_fallback_allowed(void)
 
 uint32_t gpu_backend_candidates(uint32_t request, uint32_t *out_kinds)
 {
-    // auto: the platform's default, Vulkan; on Windows Direct3D 12 when Vulkan cannot start (no driver, no device: the
-    // other renderer second, unless HALO3_RENDERER_FALLBACK=0)
-    const s_backend_entry *d3d12 = backend_entry(k_gpu_backend_d3d12);
-    const bool have_d3d12 = d3d12 != 0 && d3d12->create != 0;
-    if (request == k_gpu_renderer_auto || request == k_gpu_renderer_vulkan) {
-        out_kinds[0] = k_gpu_backend_vulkan;
-        if (!have_d3d12 || !gpu_renderer_fallback_allowed())
-            return 1;
-        out_kinds[1] = k_gpu_backend_d3d12;
-        return 2;
-    }
-#if defined(_WIN32)
-    const char *why = "the Direct3D 12 renderer is not in this build";
-#else
-    const char *why = "Direct3D 12 is Windows only";
-#endif
-    if (have_d3d12) {
-        out_kinds[0] = k_gpu_backend_d3d12;
-        if (!gpu_renderer_fallback_allowed())
-            return 1;
+#ifdef __APPLE__
+    if (request == k_gpu_renderer_metal || request == k_gpu_renderer_auto) {
+        out_kinds[0] = k_gpu_backend_metal;
+        if (!gpu_renderer_fallback_allowed()) return 1;
         out_kinds[1] = k_gpu_backend_vulkan;
         return 2;
     }
-    port_write_error("renderer: HALO3_RENDERER=d3d12 asked for, but ");
-    port_write_error(why);
-    if (!gpu_renderer_fallback_allowed()) {
-        port_write_error(" (HALO3_RENDERER_FALLBACK=0: no renderer)\n");
-        return 0;
+    if (request == k_gpu_renderer_vulkan) {
+        out_kinds[0] = k_gpu_backend_vulkan;
+        if (!gpu_renderer_fallback_allowed()) return 1;
+        out_kinds[1] = k_gpu_backend_metal;
+        return 2;
     }
-    port_write_error("; using Vulkan\n");
+#endif
+    (void)request;
     out_kinds[0] = k_gpu_backend_vulkan;
     return 1;
 }
@@ -175,13 +187,6 @@ const char *gpu_backend_pipeline_cache_file(uint32_t kind)
 {
     const s_backend_entry *entry = backend_entry(kind);
     return entry != 0 ? entry->pipeline_cache_file : "pipeline_cache.bin";
-}
-
-const char *gpu_backend_shader_pack(uint32_t kind)
-{
-    const s_backend_entry *entry = backend_entry(kind);
-    const char *path = entry != 0 && entry->shader_pack_variable != 0 ? getenv(entry->shader_pack_variable) : 0;
-    return path != 0 && path[0] != '\0' ? path : 0;
 }
 
 const char *gpu_backend_name(uint32_t kind)

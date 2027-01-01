@@ -1,9 +1,9 @@
-// port/sdk/bink (both hosts): the rest of binkxa.obj, the Bink library's XAudio sound driver (the half the game has
-// decompiled is tu/binkxenon/binkxa.cpp: DS_clear, Lock, Unlock, Volume, Pan, MixBins, SetOnOff, Pause, Close,
+// port/sdk/bink (both hosts): the rest of binkxa.obj, the Bink library's XAudio sound driver (the engine Bink layer is
+// third_party/bink/binkxa.cpp: DS_clear, Lock, Unlock, Volume, Pan, MixBins, SetOnOff, Pause, Close,
 // BinkOpenXAudio). Built like the game, against the game's Bink headers, so the names and layouts are the game's;
 // the XAudio calls go through bink_xaudio_voice.cpp (binkxa.h and the SDK's xaudio.h cannot share a unit).
 //
-// The driver, as the retail functions do it (addresses: metadata/judge-inputs/retail-names.tsv):
+// The driver, as the retail functions do it:
 //   - Open (0x711e88) gives a track a PCM voice and a ring of 0.6 s of samples (rounded up to 1 KB), played as one
 //     packet looping for ever, and fills the BINKSND function table. Bink (checksound, bink_read.cpp) writes the
 //     ring through Lock / Unlock; the first time the free space (locked_bytes, at first the whole ring or the
@@ -41,7 +41,7 @@
 #include "bink/rad_timer.h"
 #include "bink_xaudio_voice.h"
 
-// tu/binkxenon/binkxa.cpp
+// third_party/bink/binkxa.cpp
 void DS_clear(SNDCHANNEL *channel, unsigned int start, unsigned int length);
 int Lock(BINKSND *sound, unsigned char **buffer, unsigned int *length);
 void Volume(BINKSND *sound, int volume);
@@ -53,7 +53,6 @@ void Close(BINKSND *sound);
 int Ready(BINKSND *sound);
 void MixBinVolumes(BINKSND *sound, unsigned int *bins, int *volumes, unsigned int count);
 
-// @address 0x11df2a8 g_bink_xaudio_voice_count
 extern "C" int g_bink_xaudio_voice_count = 0;
 
 namespace {
@@ -120,7 +119,6 @@ unsigned poll_position(BINKSND *sound)
 
 } // namespace
 
-// @address 0x7113b8 ?set_rate_volume_and_pan@@YAXPAUBINKSND@@@Z
 void set_rate_volume_and_pan(BINKSND *sound)
 {
     SNDCHANNEL *channel = &sound->channel;
@@ -160,7 +158,6 @@ void set_rate_volume_and_pan(BINKSND *sound)
     bink_xaudio_voice_set_output(voice, channels, volumes);
 }
 
-// @address 0x7116e0 ?Ready@@YAHPAUBINKSND@@@Z
 int Ready(BINKSND *sound)
 {
     SNDCHANNEL *channel = &sound->channel;
@@ -207,7 +204,6 @@ int Ready(BINKSND *sound)
     }
 }
 
-// @address 0x7118e8 ?start_streaming@@YAXPAUSNDCHANNEL@@@Z
 void start_streaming(SNDCHANNEL *channel)
 {
     BINKSND *sound = (BINKSND *)((char *)channel - offsetof(BINKSND, channel));
@@ -239,7 +235,6 @@ void start_streaming(SNDCHANNEL *channel)
     channel->start_time = RADTimerRead();
 }
 
-// @address 0x711b18 ?MixBinVolumes@@YAXPAUBINKSND@@PAIPAHI@Z
 void MixBinVolumes(BINKSND *sound, unsigned int *bins, int *volumes, unsigned int count)
 {
     if (count > 12)
@@ -255,7 +250,6 @@ void MixBinVolumes(BINKSND *sound, unsigned int *bins, int *volumes, unsigned in
     set_rate_volume_and_pan(sound);
 }
 
-// @address 0x711e88 ?Open@@YAHPAUBINKSND@@IHHIPAUBINK@@@Z
 int Open(BINKSND *sound, unsigned int frequency, int bits, int channels, unsigned int flags, BINK *bink)
 {
     (void)flags;
@@ -272,7 +266,7 @@ int Open(BINKSND *sound, unsigned int frequency, int bits, int channels, unsigne
     void *voice = bink_xaudio_voice_create(frequency, (unsigned)channels, (unsigned)bits);
     if (voice == 0)
         return 0;
-    channel->voice.handle = (unsigned int)(size_t)voice;
+    channel->voice.handle = (decltype(channel->voice.handle))(size_t)voice;
     ring_rate(channel) = frequency;
     entry->latency = 0;
     const unsigned bytes_per_second = (unsigned)(bits >> 3) * (unsigned)channels * frequency;
@@ -287,7 +281,7 @@ int Open(BINKSND *sound, unsigned int frequency, int bits, int channels, unsigne
                            movie->frame_rate);
     channel->buffer = (unsigned char *)radmalloc((int)channel->buffer_size, 0, 0, 0, 0, 0);
     if (channel->buffer == 0) {
-        XAudioVoice_Release((int)channel->voice.handle);
+        XAudioVoice_Release(channel->voice.handle);
         channel->voice.handle = 0;
         return 0;
     }

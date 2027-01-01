@@ -16,6 +16,7 @@ __declspec(dllimport) char *__cdecl getenv(const char *name);
 char *getenv(const char *name);
 #endif
 
+#include "../runtime/port_cpu.h"
 #include "xam_profile.h"
 #include "../kernel/storage.h"
 #include "../online/live.h"
@@ -71,7 +72,7 @@ static struct {
 static void profiles_lock(void)
 {
     while (__atomic_test_and_set(&g_profiles.busy, __ATOMIC_ACQUIRE))
-        __builtin_ia32_pause();
+        port_cpu_relax();
 }
 static void profiles_unlock(void) { __atomic_clear(&g_profiles.busy, __ATOMIC_RELEASE); }
 
@@ -317,7 +318,7 @@ static void profiles_enter(void)
             __atomic_store_n(&g_profiles.ready, 2, __ATOMIC_RELEASE);
         }
         while (__atomic_load_n(&g_profiles.ready, __ATOMIC_ACQUIRE) != 2)
-            __builtin_ia32_pause();
+            port_cpu_relax();
     }
     profiles_lock();
 }
@@ -605,6 +606,42 @@ static unsigned long put_line(char *out, const profile_record *record)
     return 17 + n + 1;
 }
 
+#ifdef __APPLE__
+int port_profile_register_before_start(const char *gamertag)
+{
+    if (!port_profile_gamertag_valid(gamertag) || g_profiles.ready)
+        return 0;
+    for (char n = '1'; n <= '4'; ++n) {
+        char builtin[] = "Player 1";
+        builtin[7] = n;
+        if (same_gamertag(gamertag, builtin))
+            return 1;
+    }
+    // Use the same catalog parser, XUID and atomic writer as the Guide.
+    // Calling port_profile_create here would also initialize sign-in state.
+    char text[PROFILE_CATALOG_BYTES] = PROFILE_CATALOG_HEADER;
+    unsigned int size = 0;
+    unsigned int result = port_storage_data_read(PROFILE_CATALOG_FILE, text, sizeof(text), &size);
+    if (result == PROFILE_ERROR_FILE_NOT_FOUND || result == PROFILE_ERROR_PATH_NOT_FOUND)
+        size = sizeof(PROFILE_CATALOG_HEADER) - 1;
+    else if (result != PROFILE_ERROR_SUCCESS)
+        return 0;
+    profile_record records[PROFILE_CREATED_MAX];
+    long count = catalog_parse(text, size, records);
+    if (count < 0)
+        return 0;
+    profile_qword xuid = gamertag_xuid(gamertag);
+    if (name_taken(records, count, gamertag, xuid))
+        return 1;
+    if (count == PROFILE_CREATED_MAX)
+        return 0;
+    records[count].xuid = xuid;
+    __builtin_memcpy(records[count].gamertag, gamertag, text_length(gamertag) + 1);
+    size += (unsigned int)put_line(text + size, &records[count]);
+    return port_storage_data_write(PROFILE_CATALOG_FILE, text, size) == PROFILE_ERROR_SUCCESS;
+}
+#endif
+
 static unsigned long create_error_locked(const char *gamertag, profile_qword xuid)
 {
     if (g_profiles.file_error != PROFILE_ERROR_SUCCESS)
@@ -638,7 +675,7 @@ unsigned long port_profile_create(const char *gamertag, unsigned long *index)
     record.xuid = gamertag_xuid(gamertag);
     // one create at a time: the file is rewritten (outside the state's lock) from the lines it has and this one
     while (__atomic_test_and_set(&g_profiles.creating, __ATOMIC_ACQUIRE))
-        __builtin_ia32_pause();
+        port_cpu_relax();
     static char text[PROFILE_CATALOG_BYTES];
     unsigned long size = sizeof(PROFILE_CATALOG_HEADER) - 1, result = PROFILE_ERROR_SUCCESS;
     __builtin_memcpy(text, PROFILE_CATALOG_HEADER, size);
@@ -683,6 +720,16 @@ void port_profile_suggest_gamertag(char gamertag[PORT_PROFILE_GAMERTAG_MAX + 1])
         if (!used)
             break;
     }
+    profiles_leave();
+}
+
+void port_profile_bump_serial(unsigned long user_index)
+{
+    if (user_index >= PORT_PROFILE_USERS)
+        return;
+    profiles_enter();
+    if (g_profiles.users[user_index].kind != PORT_SIGNIN_NONE)
+        g_profiles.users[user_index].serial = ++g_profiles.last_serial;
     profiles_leave();
 }
 

@@ -1,0 +1,24 @@
+#ifndef PROFILER_PROFILER_STOPWATCH_H
+#define PROFILER_PROFILER_STOPWATCH_H
+
+#include <stddef.h>
+
+class c_stop_watch
+{
+public:
+    c_stop_watch();
+    ~c_stop_watch() {}
+    __int64 start();
+
+private:
+    __int64 get_current_delta() const;
+    static __forceinline __int64 get_absolute_time();
+
+    __int64 m_accumulated;
+    __int64 m_start_time;
+    bool m_paused;
+};
+
+static_assert(sizeof(c_stop_watch) == 0x18, "stop_watch_size");
+
+#endif // PROFILER_PROFILER_STOPWATCH_H

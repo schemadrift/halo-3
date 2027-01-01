@@ -43,6 +43,7 @@
 #include "live.h"
 #include "../kernel/xapi_io.h"
 #include "../runtime/port_runtime.h"
+#include "../runtime/port_l10n.h"
 #include "../xam/guide.h"
 #include "../xam/guide_ingame.h"
 #include "../xam/xam_profile.h"
@@ -360,8 +361,10 @@ DWORD XEnumerate(HANDLE hEnum, PVOID pvBuffer, DWORD cbBuffer, PDWORD pcItemsRet
 DWORD XOnlineStartup()
 {
     s_live_trace trace("XOnlineStartup");
-    if (port_live_enabled())
+    if (port_live_enabled()) {
+        guide_register_live_hooks();
         port_live_startup();
+    }
     return ERROR_SUCCESS;
 }
 
@@ -996,6 +999,15 @@ bool profile_settings_parse(s_profile_settings *table, const BYTE *payload, DWOR
     return false;
 }
 
+// Share the XUser store lock and parser with the background reconciler.
+extern "C" PORT_MS_ABI void port_cloud_store_lock(void) { lock_enter(&g_lock); }
+extern "C" PORT_MS_ABI void port_cloud_store_unlock(void) { lock_leave(&g_lock); }
+extern "C" PORT_MS_ABI int port_cloud_settings_valid(const unsigned char *bytes, unsigned int size, unsigned int count)
+{
+    static s_profile_settings scratch;
+    return profile_settings_parse(&scratch, bytes, size, count);
+}
+
 void trace_profile_store(const char *what, const char *name, DWORD count)
 {
     if (!trace_on())
@@ -1069,8 +1081,10 @@ DWORD profile_settings_save(DWORD user_index)
         at += 12 + ((size + 3) & ~3u);
     }
     const DWORD result = store_write(name, k_profile_settings_magic, table->count, at - k_store_header_size);
-    if (result == ERROR_SUCCESS)
+    if (result == ERROR_SUCCESS) {
         trace_profile_store("saved", name, table->count);
+        port_live_cloud_dirty(user_index);
+    }
     return result;
 }
 
@@ -1274,9 +1288,10 @@ struct s_spa {
     DWORD spa_size;
     const BYTE *achievements; // XACH entries, 0x24 bytes each (big-endian)
     DWORD achievement_count;
-    const BYTE *strings; // the XSTR entries of the default language: id, length, UTF-8
+    const BYTE *strings; // the XSTR entries of the active language: id, length, UTF-8
     DWORD strings_size;
     DWORD string_count;
+    DWORD language;
 };
 s_spa g_spa;
 
@@ -1307,6 +1322,34 @@ const BYTE *spa_entry(const BYTE *spa, DWORD size, DWORD section, DWORD id, DWOR
     return 0;
 }
 
+static void spa_select_strings(s_spa *out, DWORD language)
+{
+    out->strings = 0;
+    out->strings_size = 0;
+    out->string_count = 0;
+    out->language = language;
+    if (out->spa_base == 0 || out->spa_size == 0)
+        return;
+    DWORD length = 0;
+    const BYTE *xstr = language != 0 ? spa_entry(out->spa_base, out->spa_size, 3, language, &length) : 0;
+    if (xstr == 0 || length < 14 || get32_be(xstr) != 0x58535452) {
+        // Prefer English if available, then the SPA's XSTC default language.
+        xstr = spa_entry(out->spa_base, out->spa_size, 3, 1, &length);
+        if (xstr == 0 || length < 14 || get32_be(xstr) != 0x58535452) {
+            DWORD fallback = 1;
+            const BYTE *xstc = spa_entry(out->spa_base, out->spa_size, 1, 0x58535443, &length); // metadata "XSTC": the default language
+            if (xstc != 0 && length >= 16 && get32_be(xstc) == 0x58535443)
+                fallback = get32_be(xstc + 12);
+            xstr = spa_entry(out->spa_base, out->spa_size, 3, fallback, &length);
+        }
+    }
+    if (xstr != 0 && length >= 14 && get32_be(xstr) == 0x58535452) {
+        out->strings = xstr + 14;
+        out->strings_size = length - 14;
+        out->string_count = get16_be(xstr + 12);
+    }
+}
+
 // Parses an XDBF SPA blob into `out`. Returns true when valid XDBF with an XACH table.
 bool spa_parse(const BYTE *spa, DWORD size, s_spa *out)
 {
@@ -1324,24 +1367,21 @@ bool spa_parse(const BYTE *spa, DWORD size, s_spa *out)
             out->achievement_count = count;
         }
     }
-    DWORD language = 1; // English, unless the SPA says otherwise
-    const BYTE *xstc = spa_entry(spa, size, 1, 0x58535443, &length); // metadata "XSTC": the default language
-    if (xstc != 0 && length >= 16 && get32_be(xstc) == 0x58535443)
-        language = get32_be(xstc + 12);
-    const BYTE *xstr = spa_entry(spa, size, 3, language, &length); // the string table of that language
-    if (xstr != 0 && length >= 14 && get32_be(xstr) == 0x58535452) {
-        out->strings = xstr + 14;
-        out->strings_size = length - 14;
-        out->string_count = get16_be(xstr + 12);
-    }
+    spa_select_strings(out, XTLGetLanguage());
     return out->achievement_count != 0;
 }
 
 // Under the lock.
 const s_spa &spa_get()
 {
-    if (g_spa.searched)
+    if (g_spa.searched) {
+        if (g_spa.spa_base != 0) {
+            const DWORD want = XTLGetLanguage();
+            if (g_spa.language != want)
+                spa_select_strings(&g_spa, want);
+        }
         return g_spa;
+    }
     g_spa.searched = true;
     void *module = 0, *data = 0;
     DWORD size = 0;
@@ -1588,8 +1628,10 @@ DWORD achievements_save(DWORD user_index)
         put32(p + 12, (DWORD)(ticks >> 32));
     }
     const DWORD result = store_write(name, k_achievements_magic, table->count, 16 * table->count);
-    if (result == ERROR_SUCCESS)
+    if (result == ERROR_SUCCESS) {
         trace_achievement_store("saved", name, table->count);
+        port_live_cloud_dirty(user_index);
+    }
     return result;
 }
 
@@ -1758,7 +1800,8 @@ DWORD XUserWriteAchievements(DWORD dwNumAchievements, const XUSER_ACHIEVEMENT *p
         lock_enter(&g_lock);
         achievement_toast_details(toast_ids[i], &toast);
         lock_leave(&g_lock);
-        guide_toast_post_icon(GUIDE_TOAST_ACHIEVEMENT, toast.image_id, "Achievement Unlocked", toast.label,
+        guide_toast_post_icon(GUIDE_TOAST_ACHIEVEMENT, toast.image_id,
+                              port_l10n_get(PORT_L10N_GUIDE_ACH_UNLOCKED_TOAST), toast.label,
                               toast.gamerscore, "");
     }
     return complete(pOverlapped, result);
@@ -3054,6 +3097,9 @@ DWORD XSessionWriteStats(HANDLE hSession, XUID xuid, DWORD dwNumViews, const XSE
     XOVERLAPPED *pXOverlapped)
 {
     s_live_trace trace(pXOverlapped != 0 ? "XSessionWriteStats (overlapped)" : "XSessionWriteStats");
+    // Synthetic bot XUIDs ('H3BOT' prefix) never exist on Live; succeed locally without transmitting.
+    if ((xuid & 0xffffffffff000000ULL) == 0x4833424f54000000ULL)
+        return complete(pXOverlapped, ERROR_SUCCESS);
     if (!port_live_enabled())
         return complete(pXOverlapped, ERROR_NOT_LOGGED_ON);
 

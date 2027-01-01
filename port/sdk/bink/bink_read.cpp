@@ -1,9 +1,9 @@
-// port/sdk/bink (both hosts): the rest of binkread.obj, the Bink library's player (the half the game has decompiled is
-// tu/binkxenon/binkread.cpp: BinkSetSoundSystem, BinkSetSoundTrack, BinkGetFrameBuffersInfo,
+// port/sdk/bink (both hosts): the rest of binkread.obj, the Bink library's player (the engine Bink layer is
+// third_party/bink/binkread.cpp: BinkSetSoundSystem, BinkSetSoundTrack, BinkGetFrameBuffersInfo,
 // bink_register_frame_buffers, BinkPause, bink_set_volume, BinkSetMixBins, the RADCB priority / callback hooks),
 // over the port's own decoders (bink_codec.c). Built like the game, against the game's Bink headers: the BINK is
 // include/bink/binkread.h's bink_read_state, which the game reads as s_bink_info (bink_playback.cpp) and the
-// decompiled functions read by name.
+// engine Bink functions read by name.
 //
 // What the game and those functions rely on (offsets in bink_read_state):
 //   - movie_width / movie_height, frame_count, frame (the 1-based frame BinkDoFrame decodes next), frame_rate /
@@ -35,7 +35,6 @@
 // (frame - start_sync_frame) * rate_divisor / rate seconds after playback_start.
 //
 // Open flags: 0x00000400 BINKNOFRAMEBUFFERS (the game's planes; else this BINK allocates two sets),
-// 0x00002000 BINKPRELOADALL (the whole file read into memory at open), 0x00004000 BINKSNDTRACK,
 // 0x00100000 BINKALPHA, 0x00800000 BINKFILEHANDLE (data is an open file handle, which stays the caller's),
 // 0x04000000 BINKFROMMEMORY (data is the movie). Paths are the game's (d:\bink\...), opened through the kernel's
 // CreateFileA. Tracks are played as 16-bit PCM.
@@ -60,13 +59,13 @@ static_assert(offsetof(s_bink_info, sound_callback) == offsetof(bink_read_state,
 
 extern "C" void port_write_error(const char *text);
 
-// tu/binkxenon/binkread.cpp, radcb.cpp; bink_radcb.cpp
+// third_party/bink/binkread.cpp, radcb.cpp; bink_radcb.cpp
 extern "C" {
 void bink_set_error_string(const char *text);
 void BinkGetFrameBuffersInfo(bink_read_state *bink, s_bink_frame_buffers *buffers);
 void endframe(bink_read_state *state, unsigned int frame);
 int bink_get_priority_sound(int *callback, unsigned int priority);
-void bink_sound_callback(int context, unsigned int value);
+void bink_sound_callback(char *context, unsigned int value);
 s_callback_thread *RADCB_allocate_handler(int rate);
 void RADCB_suspend_callback(s_callback_thread *thread, s_registered_callback *registration);
 void RADCB_resume_callback(s_callback_thread *thread, s_registered_callback *registration);
@@ -76,15 +75,11 @@ int do_unregister(s_callback_thread *thread, s_registered_callback *registration
 // ---- binkread.obj's data ----
 
 extern "C" {
-// @address 0x11db800 g_bink_sound_system
 binkread_sound_system_state g_bink_sound_system;
-// @address 0x11db80c g_bink_io_thread
 int g_bink_io_thread;
-// @address 0x11db810 g_bink_sound_thread
-long g_bink_sound_thread;
+decltype(g_bink_sound_thread) g_bink_sound_thread;
 }
 
-// @address 0x11db820 g_bink_sound_track_list
 // BinkSetSoundTrack (binkread.cpp) writes the count two words before g_bink_sound_tracks (retail 0x11db828): the
 // list is one object and g_bink_sound_tracks names its tracks.
 struct s_bink_sound_track_list {
@@ -493,7 +488,6 @@ void decode_video(s_bink *b, unsigned frame)
 
 } // namespace
 
-// @address 0x70ef70 BinkOpen
 extern "C" bink_read_state *BinkOpen(const void *data, unsigned long flags)
 {
     if (data == 0)
@@ -760,7 +754,7 @@ extern "C" bink_read_state *BinkOpen(const void *data, unsigned long flags)
             thread = RADCB_allocate_handler(-13);
             if (thread)
                 RADCB_resume_handler(thread);
-            g_bink_sound_thread = (long)(size_t)thread;
+            g_bink_sound_thread = (decltype(g_bink_sound_thread))(size_t)thread;
         }
         if (thread) {
             RADCB_register_callback(thread, sound_registration(bink), (void (*)(void *))bink_get_priority_sound,
@@ -779,7 +773,6 @@ extern "C" bink_read_state *BinkOpen(const void *data, unsigned long flags)
     return bink;
 }
 
-// @address 0x711240 BinkClose
 extern "C" void BinkClose(bink_read_state *bink)
 {
     if (bink == 0)
@@ -816,7 +809,6 @@ extern "C" void BinkClose(bink_read_state *bink)
     radfree(b);
 }
 
-// @address 0x710858 BinkDoFrame
 extern "C" void BinkDoFrame(bink_read_state *bink)
 {
     if (bink == 0 || bink->frame < 1 || bink->frame > bink->frame_count)
@@ -844,7 +836,6 @@ extern "C" void BinkDoFrame(bink_read_state *bink)
     }
 }
 
-// @address 0x710e58 BinkNextFrame
 extern "C" void BinkNextFrame(bink_read_state *bink)
 {
     if (bink == 0)
@@ -864,7 +855,6 @@ extern "C" void BinkNextFrame(bink_read_state *bink)
     b->clock_started = 0;
 }
 
-// @address 0x710228 BinkWait
 // 1 while the current frame's time has not come (or the movie is paused), else 0.
 extern "C" long BinkWait(bink_read_state *bink)
 {
@@ -901,7 +891,6 @@ extern "C" long BinkWait(bink_read_state *bink)
     return (unsigned __int64)(now - bink->playback_start) < due ? 1 : 0;
 }
 
-// @address 0x70eab0 GotoFrame
 // The movie continues at `frame` (1-based; decoded by the next BinkDoFrame, from a key frame for a clean picture).
 extern "C" void GotoFrame(bink_read_state *bink, unsigned long frame)
 {
@@ -923,7 +912,6 @@ extern "C" void GotoFrame(bink_read_state *bink, unsigned long frame)
     b->wait_begin = 0;
 }
 
-// @address 0x710070 BinkGetKeyFrame
 // flags & 0xf: 0 the key frame at or before `frame`, 1 at or after, 2 the closest; flags & 0x80: not `frame` itself.
 extern "C" unsigned long BinkGetKeyFrame(bink_read_state *bink, unsigned long frame, long flags)
 {
@@ -963,7 +951,6 @@ extern "C" unsigned long BinkGetKeyFrame(bink_read_state *bink, unsigned long fr
     }
 }
 
-// @address 0x710698 BinkSetSoundOnOff
 extern "C" long BinkSetSoundOnOff(bink_read_state *bink, long on)
 {
     if (bink == 0 || bink->sound_count == 0)

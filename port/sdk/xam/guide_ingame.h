@@ -2,7 +2,7 @@
 //
 // On the console the Xbox Guide is the system's own UI, composited over the title's frame; the title keeps running
 // underneath. The port draws it the same way: once per presented frame, over the finished frame, with the game's own UI
-// renderer, fonts and button glyphs (port/probe/extra/guide_ingame_ui.cpp, called from c_rasterizer::end_frame). The
+// renderer, fonts and button glyphs (port/app/features/guide_ingame_ui.cpp, called from c_rasterizer::end_frame). The
 // renderer reads the guide's view (guide.h) here and gives back where it drew what (the hit regions), which the game
 // window's mouse is tested against. HALO3_GUIDE_RENDER chooses how the guide shows:
 //   ingame  (default)  in the game's frame, while the game's renderer can draw it (an opening before that, at
@@ -116,12 +116,13 @@ void guide_ingame_pointer(int event, int button, int x, int y, int width, int he
 // holds and fades out, and the next one queued follows it. Toasts show whether the guide shows or not. Posted for an
 // achievement newly earned (port/sdk/online/xlive_offline.cpp, XUserWriteAchievements) and a game invite received
 // (port/sdk/online/invite.c). A toast's clock runs only in frames the renderer can draw it in, so none is lost
-// to a map load. The renderer is port/probe/extra/guide_ingame_ui.cpp.
+// to a map load. The renderer is port/app/features/guide_ingame_ui.cpp.
 
 enum guide_toast_kind {
     GUIDE_TOAST_ACHIEVEMENT, // title "Achievement Unlocked", text its name, detail its gamerscore ("20 G")
     GUIDE_TOAST_INVITE,      // title "Game Invite", text who invited, hint how to accept
     GUIDE_TOAST_SIGNIN,      // online gamertag when the system sign-in dialog closes
+    GUIDE_TOAST_UPDATE,      // title "Update Available", text newer release version
 };
 
 // Room for the toasts of a whole achievement write (Halo 3 writes one user's at a time: up to 79 with ODST DLC) and

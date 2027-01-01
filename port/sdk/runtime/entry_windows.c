@@ -4,6 +4,16 @@
 #include "../input/port_input.h"
 #include "port_config.h"
 #include "port_runtime.h"
+#ifdef HALO3_DEV_MODE
+#include "../../dev/dev_bridge.h"
+__declspec(dllimport) const char *__stdcall GetCommandLineA(void);
+#endif
+
+#ifdef HALO3_WINDOWS_PACKAGE
+#include "../../packaging/launcher_windows.h"
+#endif
+
+int port_desktop_prewarm(void);
 
 typedef int(__cdecl *port_c_init)(void);
 typedef void(__cdecl *port_cpp_init)(void);
@@ -61,8 +71,23 @@ void __cdecl port_entry(void)
 {
     // PORT_TRACE_INIT=1 reports each static constructor before it runs. The settings (halo3.ini) set the HALO3_*
     // variables the launch left unset before any initializer or subsystem reads them.
+    const char *prewarm = getenv("HALO3_PREWARM_ONLY");
+    if (prewarm && prewarm[0] == '1' && !prewarm[1]) {
+        port_config_init();
+        _exit(port_desktop_prewarm());
+    }
+#ifdef HALO3_WINDOWS_PACKAGE
+    int result = port_launcher();
+    if (result != PORT_LAUNCH_PLAY) {
+        exit(result);
+        return;
+    }
+#endif
     port_install_crash_handler();
     port_protect_poisoned_data();
+#ifdef HALO3_DEV_MODE
+    port_dev_init_from_cmdline(GetCommandLineA());
+#endif
     port_config_init();
     int trace = getenv("PORT_TRACE_INIT") != 0;
     for (port_c_init *init = &port_xi_a + 1; init < &port_xi_z; init++) {

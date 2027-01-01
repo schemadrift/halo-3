@@ -1,0 +1,17 @@
+#ifndef RENDER_RENDER_TEXTURE_CAMERA_TYPES_H
+#define RENDER_RENDER_TEXTURE_CAMERA_TYPES_H
+#include <stddef.h>
+#include "render/render_camera_types.h"
+
+struct s_render_texture_camera : render_camera
+{
+    // The frame texture stores its own angles after the render camera.
+    float vertical_field_of_view;
+    float horizontal_field_of_view;
+    short width;
+    short height;
+    char name[256];
+};
+static_assert(sizeof(s_render_texture_camera) == 0x194, "render_texture_camera_size");
+static_assert(offsetof(s_render_texture_camera, vertical_field_of_view) == 0x88, "render_texture_camera_fov_offset");
+#endif

@@ -10,9 +10,8 @@
  * (HALO3_RENDERER, halo3.ini [display] renderer: gpu_renderer_requested).
  *
  * Backends:
- *   vulkan_gpu.cpp    Vulkan 1.3 (Linux, Windows): the operations over vulkan_backend.h, translating the enums below
- *   d3d12_backend.cpp Direct3D 12 (Windows): the operations over ID3D12Device (d3d12_mini.h; d3d12.dll and dxgi.dll
- *                     loaded at run time), the pack's root signature as the Xenos layout
+ *   vulkan_gpu.cpp    Vulkan 1.3 (Linux, Windows, Android): the operations over vulkan_backend.h
+ *   metal_backend.mm  Metal 3 (macOS): Apple Silicon Performance renderer
  *
  * Model. The operations are those of a modern explicit API, in neutral terms: buffers, images and their views,
  * samplers, shader modules from the shader pack, pipelines (whole, or linked from library parts where the backend has
@@ -281,7 +280,7 @@ typedef void (*gpu_checkpoint_describe_function)(void *context, const void *mark
 enum e_gpu_backend_kind {
     k_gpu_backend_none = 0,
     k_gpu_backend_vulkan = 1,
-    k_gpu_backend_d3d12 = 2,
+    k_gpu_backend_metal = 2,
 };
 
 /* Window systems a surface may be created for (instance extensions or factories are chosen at creation). The values
@@ -293,6 +292,8 @@ enum e_gpu_window_system {
     k_gpu_window_system_xcb = 3,
     k_gpu_window_system_headless = 4, /* a swapchain with no window (testing) */
     k_gpu_window_system_wayland = 5,
+    k_gpu_window_system_android = 6,
+    k_gpu_window_system_metal = 7,
 };
 
 struct s_gpu_backend_create_info {
@@ -305,16 +306,19 @@ struct s_gpu_backend_create_info {
     uint32_t pipeline_cache_size;
     gpu_log_function log;             /* NULL: port_write_error (port/sdk/runtime) */
     void *log_context;
+    uint32_t presentation_only;       /* frames, shared buffers and presentation; no game draw commands */
     uint32_t xenos_features;          /* nonzero: also turn on what translated Xenos shaders use (shader pack version
                                          3 / 4) when the device has it (caps report what it got) */
+    uint32_t compile_only;            /* headless cache compiler, no frame resources */
+    uint32_t shader_abi;              /* 0 for generic rendering, 2 for Performance, 5 or 6 for Original */
 };
 
 /* What a backend and its device can do. Filled at creation, constant afterwards. */
 #define GPU_FRAMES_MAX 4u
 struct s_gpu_caps {
     uint32_t kind;                    /* e_gpu_backend_kind */
-    const char *name;                 /* the backend's log name: "vulkan", "d3d12" */
-    const char *api_name;             /* "Vulkan", "Direct3D 12" */
+    const char *name;                 /* the backend's log name: "vulkan", "metal" */
+    const char *api_name;             /* "Vulkan", "Metal" */
     uint32_t api_major, api_minor;    /* the device's API version */
     char device_name[256];
     uint32_t shader_module_format;    /* SHADER_PACK_MODULE_FORMAT_SPIRV / _DXIL (port/shaders/shader_pack.h) */
@@ -328,6 +332,7 @@ struct s_gpu_caps {
     uint32_t buffer_device_address;   /* 1: vertex fetch / memexport by device address; 0: by view + byte offset */
     uint32_t vertex_id_excludes_base_vertex;
     uint32_t point_sprites;           /* 1: points rasterized as sprites from PointSize; 0: the pack's point GS */
+    uint32_t unit_point_size_only;    /* native rasterization limited to one host pixel */
     uint32_t triangle_fans;           /* 1: k_gpu_topology_triangle_fan drawn as such; 0: fans come as triangle lists */
     uint32_t clip_distance;
     uint32_t geometry;                /* geometry shaders (rectangle lists; point lists without point_sprites) */
@@ -339,6 +344,11 @@ struct s_gpu_caps {
     /* the universal Xenos layout's bind counts must fit (gpu_xenos_layout checks them too) */
     uint32_t max_stage_samplers, max_stage_sampled_images, max_stage_uniform_buffers, max_dynamic_uniform_buffers;
     uint32_t max_bind_groups;
+    uint32_t pipeline_cache_loaded;   /* compatible initial Vulkan cache accepted by the driver */
+    uint8_t filter_to_half[k_gpu_format_count]; /* sampled formats that need float16 for linear filtering */
+    uint32_t pwl_float16;             /* gamma targets use float16 when RGBA16 UNORM cannot be filtered */
+    uint32_t vertex_snorm10_unpack;   /* 1 when 10/11-bit SNORM vertex attributes must unpack to R8G8B8A8_SNORM */
+    uint32_t extended_dynamic_state;  /* 1 when cull/depth/stencil/vertex-stride are dynamic per draw */
 };
 
 /* Counters since the backend was made (HALO3_FRAME_STATS, HALO3_FRAME_TRACE). */
@@ -586,6 +596,25 @@ enum e_gpu_clear_flags {
     k_gpu_clear_depth = 2,
     k_gpu_clear_stencil = 4,
     k_gpu_discard_color = 8, // upcoming draw replaces every sample in the selected attachment
+    k_gpu_untouched_depth = 16,   // standalone pass accesses only the other aspect
+    k_gpu_untouched_stencil = 32,
+};
+
+enum e_gpu_color_load { k_gpu_color_load_copy, k_gpu_color_load_pwl_decode, k_gpu_color_load_pwl_encode };
+struct s_gpu_fp_color_load {
+    s_gpu_image *source;
+    void *pipeline;
+    gpu_bind_group set;
+    uint32_t slot;
+};
+
+/* A full depth/stencil attachment load, optionally taking one sample
+ * per block from a higher-resolution source. Zero scale is a 1:1 copy. */
+struct s_gpu_depth_load {
+    s_gpu_image *source;
+    void *stencil_view;
+    void *pipeline;
+    uint32_t scale, gather_rows;
 };
 
 struct s_gpu_clear {
@@ -647,6 +676,7 @@ struct s_gpu_backend_ops {
     gpu_view (*image_view)(const s_gpu_backend *gpu, const s_gpu_image *image);
     gpu_view (*image_sampled_view)(const s_gpu_backend *gpu, const s_gpu_image *image);
     gpu_view (*image_array_view)(s_gpu_backend *gpu, s_gpu_image *image);
+    gpu_view (*image_first_layer_view)(s_gpu_backend *gpu, s_gpu_image *image);
     gpu_view (*image_swizzled_view)(s_gpu_backend *gpu, s_gpu_image *image, uint32_t swizzle);
     gpu_result (*image_upload)(s_gpu_backend *gpu, s_gpu_image *image, const struct s_gpu_image_region *regions,
                                uint32_t region_count, const void *data, uint32_t size);
@@ -752,6 +782,10 @@ struct s_gpu_backend_ops {
     void (*cmd_draw_indexed)(s_gpu_backend *gpu, uint32_t index_count, uint32_t instance_count, uint32_t first_index,
                              int32_t vertex_offset, uint32_t first_instance);
     void (*cmd_dispatch)(s_gpu_backend *gpu, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z);
+    /* Optional linear update. The only writable resource is buffer and
+     * the shader reads and writes it only within [begin, end) in bytes. */
+    void (*cmd_dispatch_range)(s_gpu_backend *gpu, uint32_t groups_x, const s_gpu_buffer *buffer,
+                               uint64_t begin, uint64_t end);
     void (*cmd_memory_barrier)(s_gpu_backend *gpu);
     void (*cmd_copy_buffer)(s_gpu_backend *gpu, s_gpu_buffer *source, uint32_t source_offset, s_gpu_buffer *destination,
                             uint32_t destination_offset, uint32_t size);
@@ -764,15 +798,23 @@ struct s_gpu_backend_ops {
 
     /* the port's compute helper passes (helper_binding.hlsli) */
     void (*cmd_reinterpret_7e3)(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination);
+    uint32_t (*cmd_decode_7e3)(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination);
     uint32_t (*cmd_convert_pwl)(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination, uint32_t encode);
     uint32_t (*cmd_downscale_image)(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination);
     uint32_t (*cmd_pack_depth_stencil)(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination,
                                        uint32_t float_depth);
+#ifdef HALO3_64BIT
+    uint32_t (*cmd_gather_depth)(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination,
+                                 s_gpu_buffer *parameters, uint32_t offset, uint32_t width, uint32_t height);
+#endif
     void (*cmd_apply_display_gamma)(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination,
                                     s_gpu_buffer *ramp, uint32_t ramp_offset);
     uint32_t (*cmd_scale_image_rect)(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination,
                                      s_gpu_buffer *parameters, uint32_t parameters_offset, uint32_t width,
                                      uint32_t height);
+    uint32_t (*cmd_antialias)(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination,
+                              s_gpu_image *edges, s_gpu_image *weights, s_gpu_buffer *parameters,
+                              uint32_t offset, int32_t x, int32_t y, uint32_t width, uint32_t height);
 
     /* occlusion queries */
     int (*occlusion_begin)(s_gpu_backend *gpu, uint32_t *out_serial, uint32_t *out_record);
@@ -787,6 +829,50 @@ struct s_gpu_backend_ops {
     gpu_result (*swapchain_acquire)(s_gpu_backend *gpu, uint32_t *out_image_index);
     void (*cmd_blit_to_swapchain)(s_gpu_backend *gpu, s_gpu_render_target *target);
     gpu_result (*swapchain_present)(s_gpu_backend *gpu);
+    /* Optional direct scanout. Return zero to use apply_display_gamma followed by blit_to_swapchain.
+     * passthrough is true when neither a gamma curve nor a 7e3 conversion is requested. */
+    uint32_t (*cmd_present_gamma)(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_buffer *ramp,
+                                  uint32_t ramp_offset, uint32_t passthrough)
+#ifdef __cplusplus
+        = nullptr
+#endif
+        ;
+    /* Optional tile-local attachment load. Successful preparation guarantees
+     * that cmd_begin_rendering_load can reproduce the copy/transfer function
+     * before the first game draw, without a full intermediate memory pass. */
+    uint32_t (*prepare_color_load)(s_gpu_backend *gpu, s_gpu_image *const *colors, uint32_t color_count,
+                                   s_gpu_image *depth, uint32_t slot, s_gpu_image *source, uint32_t mode,
+                                   struct s_gpu_fp_color_load *load)
+#ifdef __cplusplus
+        = nullptr
+#endif
+        ;
+    uint32_t (*prepare_depth_load)(s_gpu_backend *gpu, s_gpu_image *const *colors, uint32_t color_count,
+                                   s_gpu_image *depth, s_gpu_image *source, uint32_t scale, uint32_t gather_rows,
+                                   struct s_gpu_depth_load *load)
+#ifdef __cplusplus
+        = nullptr
+#endif
+        ;
+    void (*cmd_begin_rendering_load)(s_gpu_backend *gpu, s_gpu_image *const *colors, uint32_t color_count,
+                                     s_gpu_image *depth, const struct s_gpu_clear *clear,
+                                     const struct s_gpu_fp_color_load *load, const struct s_gpu_depth_load *depth_load)
+#ifdef __cplusplus
+        = nullptr
+#endif
+        ;
+    /* Optional early completion for small export snapshots. Read the
+     * staging buffer only after the recorded copy has become CPU-visible. */
+    uint32_t (*cmd_export_snapshot)(s_gpu_backend *, s_gpu_buffer *src, s_gpu_buffer *staging, uint32_t bytes)
+#ifdef __cplusplus
+        = nullptr
+#endif
+        ;
+    uint32_t (*wait_export_snapshot)(s_gpu_backend *, s_gpu_buffer *staging)
+#ifdef __cplusplus
+        = nullptr
+#endif
+        ;
 };
 
 /* A backend: its operations and capabilities, followed by its own state (each backend's object begins with this). */
@@ -803,14 +889,14 @@ struct s_gpu_backend {
 /* ---- selection (gpu_backend.cpp) ---- */
 
 enum e_gpu_renderer {
-    k_gpu_renderer_auto = 0,   /* the platform's default: Vulkan (Linux; Windows with Direct3D 12 when it cannot start) */
+    k_gpu_renderer_auto = 0,   /* the platform's default: Vulkan (Linux, Windows, Android), Metal (macOS) */
     k_gpu_renderer_vulkan = 1,
-    k_gpu_renderer_d3d12 = 2,
+    k_gpu_renderer_metal = 2,
 };
 
-/* The renderer the launch asks for: HALO3_RENDERER (auto | vulkan | d3d12; port_config fills it from halo3.ini's
- * [display] renderer when the launch did not set it), auto when unset. A value it cannot take is reported and taken as
- * auto. */
+/* The renderer the launch asks for: HALO3_RENDERER (auto | vulkan, plus metal on macOS; port_config fills it from
+ * halo3.ini's [display] renderer when the launch did not set it), auto when unset. A value it cannot take is reported
+ * and taken as auto. */
 uint32_t gpu_renderer_requested(void);
 /* Whether a renderer that cannot start may fall back to the other: HALO3_RENDERER_FALLBACK=0 says no (the renderer
  * then stays off with the reason logged, as when no backend can start); anything else, or unset, yes. */
@@ -820,24 +906,20 @@ int gpu_renderer_fallback_allowed(void);
  * Returns the count. */
 uint32_t gpu_backend_candidates(uint32_t request, uint32_t *out_kinds);
 /* The pipeline cache data file of a backend kind ("pipeline_cache.bin" for Vulkan: its blob is the driver's). */
+/* NULL when the backend uses native driver caching instead of a serialized blob. */
 const char *gpu_backend_pipeline_cache_file(uint32_t kind);
-/* The shader pack a backend kind draws with when the launch names one for it alone (HALO3_SHADER_PACK_DXIL for
- * Direct3D 12, which port_config sets to halo3_shaders_dxil.pack when it finds one), else NULL: shader_pack_open's own
- * choice (HALO3_SHADER_PACK, then the default files). */
-const char *gpu_backend_shader_pack(uint32_t kind);
-/* The log name of a backend kind ("vulkan", "d3d12"). */
+/* The log name of a backend kind ("vulkan", "metal"). */
 const char *gpu_backend_name(uint32_t kind);
 /* Makes a backend of `kind`. k_gpu_unsupported when this build or platform has none of that kind. */
 gpu_result gpu_backend_create(uint32_t kind, const struct s_gpu_backend_create_info *info, s_gpu_backend **out_backend);
 
 /* The backends' own creators (gpu_backend.cpp's registry). */
-gpu_result vulkan_gpu_backend_create(const struct s_gpu_backend_create_info *info, s_gpu_backend **out_backend);
-#ifdef HALO3_64BIT
-/* Fast path for a 4x EDRAM depth view. Returns 0 when the caller should use rectangle copies. */
-uint32_t gpu_cmd_gather_depth(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination,
-                             s_gpu_buffer *parameters, uint32_t offset, uint32_t width, uint32_t height);
+#ifdef __APPLE__
+gpu_result metal_gpu_backend_create(const struct s_gpu_backend_create_info *info, s_gpu_backend **out_backend);
+int port_metal_smoke(const char *metallib, const char *pack);
 #endif
-gpu_result d3d12_gpu_backend_create(const struct s_gpu_backend_create_info *info, s_gpu_backend **out_backend);
+
+gpu_result vulkan_gpu_backend_create(const struct s_gpu_backend_create_info *info, s_gpu_backend **out_backend);
 
 #ifdef __cplusplus
 }
@@ -919,6 +1001,9 @@ GPU_INLINE gpu_view gpu_image_view(const s_gpu_backend *gpu, const s_gpu_image *
 GPU_INLINE gpu_view gpu_image_sampled_view(const s_gpu_backend *gpu, const s_gpu_image *image)
 { return gpu->ops->image_sampled_view(gpu, image); }
 GPU_INLINE gpu_view gpu_image_array_view(s_gpu_backend *gpu, s_gpu_image *image) { return gpu->ops->image_array_view(gpu, image); }
+/* Unlayered 2D coordinates on Xenos address face/layer zero of a cube or 2D array. */
+GPU_INLINE gpu_view gpu_image_first_layer_view(s_gpu_backend *gpu, s_gpu_image *image)
+{ return gpu->ops->image_first_layer_view(gpu, image); }
 GPU_INLINE gpu_view gpu_image_swizzled_view(s_gpu_backend *gpu, s_gpu_image *image, uint32_t swizzle)
 { return gpu->ops->image_swizzled_view(gpu, image, swizzle); }
 GPU_INLINE gpu_result gpu_image_upload(s_gpu_backend *gpu, s_gpu_image *image, const struct s_gpu_image_region *regions,
@@ -1158,6 +1243,9 @@ GPU_INLINE void gpu_cmd_checkpoint(s_gpu_backend *gpu, const void *marker) { gpu
  * parameters). Those returning uint32_t return 0 when nothing was recorded (format or feature missing). */
 GPU_INLINE void gpu_cmd_reinterpret_7e3(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination)
 { gpu->ops->cmd_reinterpret_7e3(gpu, source, destination); }
+/* Inverse of reinterpret_7e3, restoring an aliased 2_10_10_10 image to its float16 target. */
+GPU_INLINE uint32_t gpu_cmd_decode_7e3(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination)
+{ return gpu->ops->cmd_decode_7e3(gpu, source, destination); }
 GPU_INLINE uint32_t gpu_cmd_convert_pwl(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination, uint32_t encode)
 { return gpu->ops->cmd_convert_pwl(gpu, source, destination, encode); }
 GPU_INLINE uint32_t gpu_cmd_downscale_image(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination)
@@ -1165,6 +1253,12 @@ GPU_INLINE uint32_t gpu_cmd_downscale_image(s_gpu_backend *gpu, s_gpu_image *sou
 GPU_INLINE uint32_t gpu_cmd_pack_depth_stencil(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination,
                                                uint32_t float_depth)
 { return gpu->ops->cmd_pack_depth_stencil(gpu, source, destination, float_depth); }
+#ifdef HALO3_64BIT
+/* Fast path for a 4x EDRAM depth view. Returns 0 when the caller should use rectangle copies. */
+GPU_INLINE uint32_t gpu_cmd_gather_depth(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination,
+                                         s_gpu_buffer *parameters, uint32_t offset, uint32_t width, uint32_t height)
+{ return gpu->ops->cmd_gather_depth(gpu, source, destination, parameters, offset, width, height); }
+#endif
 GPU_INLINE void gpu_cmd_apply_display_gamma(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination,
                                             s_gpu_buffer *ramp, uint32_t ramp_offset)
 { gpu->ops->cmd_apply_display_gamma(gpu, source, destination, ramp, ramp_offset); }
@@ -1172,6 +1266,12 @@ GPU_INLINE uint32_t gpu_cmd_scale_image_rect(s_gpu_backend *gpu, s_gpu_image *so
                                              s_gpu_buffer *parameters, uint32_t parameters_offset, uint32_t width,
                                              uint32_t height)
 { return gpu->ops->cmd_scale_image_rect(gpu, source, destination, parameters, parameters_offset, width, height); }
+/* Pre-HUD AA inside a viewport (aa_post.hlsl). FXAA takes no scratch images. SMAA uses edges and weights,
+ * both RGBA8 UNORM. Parameters contain int4 { x, y, width, height } at offset. */
+GPU_INLINE uint32_t gpu_cmd_antialias(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination,
+                                      s_gpu_image *edges, s_gpu_image *weights, s_gpu_buffer *parameters,
+                                      uint32_t offset, int32_t x, int32_t y, uint32_t width, uint32_t height)
+{ return gpu->ops->cmd_antialias(gpu, source, destination, edges, weights, parameters, offset, x, y, width, height); }
 
 /* Occlusion queries (D3DQUERYTYPE_OCCLUSION): begin opens one in the recording frame (its frame serial and record in
  * the outs; 0 when none can be had), the draws until end count their passing samples across renderings; result: 1
@@ -1197,5 +1297,43 @@ GPU_INLINE gpu_result gpu_swapchain_acquire(s_gpu_backend *gpu, uint32_t *out_im
 GPU_INLINE void gpu_cmd_blit_to_swapchain(s_gpu_backend *gpu, s_gpu_render_target *target)
 { gpu->ops->cmd_blit_to_swapchain(gpu, target); }
 GPU_INLINE gpu_result gpu_swapchain_present(s_gpu_backend *gpu) { return gpu->ops->swapchain_present(gpu); }
+
+#ifdef HALO3_DEV_MODE
+/* Dev-only 2D frosted-glass overlay & post-effects pass, drawn onto the display target before swapchain blit.
+ * Excluded from Release builds and public release-source exports. */
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef struct s_gpu_overlay_vertex {
+    float x, y;
+    float u, v;
+    uint32_t rgba;
+} s_gpu_overlay_vertex;
+
+typedef struct s_gpu_overlay_cmd {
+    uint32_t index_offset;
+    uint32_t index_count;
+    int32_t vertex_offset;
+    int32_t clip_x, clip_y, clip_w, clip_h;
+    uint32_t tex_mode;   /* 0 = font/solid, 1 = frosted glass backdrop, 2 = 3D thumbnail atlas */
+    float glass_tint;    /* tint blend for tex_mode == 1 (e.g. 0.56f) */
+} s_gpu_overlay_cmd;
+
+void gpu_cmd_dev_postfx(s_gpu_backend *gpu, s_gpu_render_target *target,
+                        int prepare_glass, float tilt_shift_strength,
+                        const uint8_t *outline_mask, uint32_t outline_w, uint32_t outline_h,
+                        uint32_t outline_rgba);
+void gpu_cmd_draw_overlay(s_gpu_backend *gpu, s_gpu_render_target *target,
+                          const uint8_t *atlas_rgba, uint32_t atlas_w, uint32_t atlas_h,
+                          uint32_t atlas_generation,
+                          const uint8_t *thumb_rgba, uint32_t thumb_w, uint32_t thumb_h,
+                          uint32_t thumb_generation,
+                          const s_gpu_overlay_vertex *verts, uint32_t vertex_count,
+                          const uint16_t *indices, uint32_t index_count,
+                          const s_gpu_overlay_cmd *cmds, uint32_t cmd_count);
+#ifdef __cplusplus
+}
+#endif
+#endif
 
 #endif /* PORT_D3D_GPU_BACKEND_H */

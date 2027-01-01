@@ -1,8 +1,23 @@
 // port/sdk/kernel (both hosts): xapilib calls with no Win32 counterpart, or whose Xbox meaning differs from the
 // host's: the default XMemAlloc allocator, NT status errors, title modules, the dashboard, the screen saver, PIX
 // counters, and the cache-line copy routines. Some reach the port under the game's own names for them (noted).
+#include "../runtime/port_cpu.h"
+#include "../runtime/port_thread_policy.h"
 #include "../runtime/port_runtime.h"
 #include "../audio/port_audio.h"
+#if defined(__linux__) && !defined(__APPLE__)
+#include <sys/prctl.h>
+#endif
+
+#if PORT_HAS_FAST_THREAD_TOKEN
+// Direct-mapped TPIDR_EL0 -> engine thread_index table so get_current_thread_index() avoids
+// Android API 28's __emutls_get_address() -> pthread_getspecific() on every texture bind/draw.
+struct port_fast_thread_index_slot {
+    unsigned long long tp;
+    int index;
+};
+struct port_fast_thread_index_slot g_port_fast_thread_index[64];
+#endif
 
 typedef unsigned int port_dword;
 typedef __SIZE_TYPE__ port_size_t;
@@ -41,7 +56,7 @@ static volatile char port_xmem_busy;
 static void port_xmem_lock(void)
 {
     while (__atomic_test_and_set(&port_xmem_busy, __ATOMIC_ACQUIRE))
-        __builtin_ia32_pause();
+        port_cpu_relax();
 }
 static void port_xmem_unlock(void) { __atomic_clear(&port_xmem_busy, __ATOMIC_RELEASE); }
 
@@ -267,6 +282,7 @@ port_xbox_krnl_version XboxKrnlVersion = { 2, 0, 0x17f2, 0 };
 
 #define PORT_MIRROR_COPY_MAX_HELPERS 7
 #define PORT_MIRROR_COPY_MIN_BYTES (256u * 1024u)
+#define PORT_MIRROR_COPY_WAITER (1u << 31)
 
 static struct {
     volatile int init_state; // 0 = uninit, 1 = initing, 2 = ready
@@ -283,12 +299,19 @@ static struct {
 static void *mirror_copy_worker(void *arg)
 {
     const int id = (int)(intptr_t)arg; // 1 .. num_helpers
+#if defined(__linux__) && !defined(__APPLE__)
+    {
+        char tname[16] = "mirror_copy_0";
+        tname[12] = (char)('0' + (id % 10));
+        prctl(PR_SET_NAME, tname, 0, 0, 0);
+    }
+#endif
     uint32_t seen = 0;
     for (;;) {
         uint32_t gen = __atomic_load_n(&g_mirror_copy.gen, __ATOMIC_ACQUIRE);
         if (gen == seen) {
-            for (int spin = 0; spin < 256 && gen == seen; ++spin) {
-                __builtin_ia32_pause();
+            for (int spin = 0; spin < PORT_MIRROR_COPY_WORKER_SPINS && gen == seen; ++spin) {
+                port_cpu_relax();
                 gen = __atomic_load_n(&g_mirror_copy.gen, __ATOMIC_ACQUIRE);
             }
             if (gen == seen) {
@@ -309,7 +332,8 @@ static void *mirror_copy_worker(void *arg)
                 len = chunk;
             __builtin_memcpy(g_mirror_copy.dst + start, g_mirror_copy.src + start, len);
         }
-        __atomic_fetch_sub(&g_mirror_copy.remaining, 1u, __ATOMIC_RELEASE);
+        if (__atomic_fetch_sub(&g_mirror_copy.remaining, 1u, __ATOMIC_RELEASE) == (PORT_MIRROR_COPY_WAITER | 1u))
+            syscall(SYS_futex, &g_mirror_copy.remaining, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
     }
     return NULL;
 }
@@ -319,10 +343,10 @@ static void mirror_copy_init(void)
     int expected = 0;
     if (!__atomic_compare_exchange_n(&g_mirror_copy.init_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         while (__atomic_load_n(&g_mirror_copy.init_state, __ATOMIC_ACQUIRE) != 2)
-            __builtin_ia32_pause();
+            port_cpu_relax();
         return;
     }
-    int threads = 4;
+    int threads = PORT_MIRROR_COPY_DEFAULT_THREADS;
     const char *env = getenv("HALO3_MIRROR_COPY_THREADS");
     if (env && env[0]) {
         int v = atoi(env);
@@ -371,8 +395,19 @@ static void restricted_memory_copy_parallel(void *destination, const void *sourc
     const unsigned int first_len = chunk < size ? chunk : size;
     __builtin_memcpy(destination, source, first_len);
 
-    while (__atomic_load_n(&g_mirror_copy.remaining, __ATOMIC_ACQUIRE) != 0)
-        __builtin_ia32_pause();
+    // Helpers usually finish alongside the caller. Park if a helper was descheduled during its copy.
+    for (int spin = 0; __atomic_load_n(&g_mirror_copy.remaining, __ATOMIC_ACQUIRE) != 0; ++spin) {
+        if (spin < PORT_MIRROR_COPY_CALLER_SPINS) {
+            port_cpu_relax();
+            continue;
+        }
+        uint32_t left = __atomic_fetch_or(&g_mirror_copy.remaining, PORT_MIRROR_COPY_WAITER, __ATOMIC_ACQUIRE);
+        while (left & ~PORT_MIRROR_COPY_WAITER) {
+            syscall(SYS_futex, &g_mirror_copy.remaining, FUTEX_WAIT_PRIVATE, left | PORT_MIRROR_COPY_WAITER, NULL, NULL, 0);
+            left = __atomic_load_n(&g_mirror_copy.remaining, __ATOMIC_ACQUIRE);
+        }
+        break;
+    }
     __atomic_store_n(&g_mirror_copy.active, 0, __ATOMIC_RELEASE);
 }
 #endif
